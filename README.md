@@ -9,4 +9,5 @@ that a graph retriever (HippoRAG 2) resists corrections as stale copies accumula
 
 - `PREREGISTRATION.md` — hypotheses and decision rules, committed before any run.
 - `mcb/` — harness. All retrieval decisions are Mem0's own code; arms re-rank the exact candidate pool Mem0 scored.
-- `RESULTS.md` — written after the run, PASS/FAIL against the preregistration only.
+- `RESULTS.md` — PASS/FAIL against the preregistration, plus declared deviations and exploratory analyses.
+- `results/` — figures and raw per-query outputs (`raw/*.jsonl.gz`: every candidate Mem0 scored, with its score components).

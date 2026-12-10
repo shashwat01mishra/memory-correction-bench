@@ -3,7 +3,7 @@
 Variants are generated exactly as hipporag-entrenchment/experiments/extension/inject.py does
 (same md5 tag, same "title (tag)\\nbody" text), so each variant is byte-identical to that study's.
 """
-import argparse, ast, hashlib, json, os, sys, time
+import argparse, ast, hashlib, json, os, shutil, sys, time
 from datetime import datetime, timedelta, timezone
 
 from mcb.store import make_memory, add_text, pool
@@ -37,27 +37,23 @@ def main():
     targets = [json.loads(l) for l in open(os.path.join(a.he, "experiments/extension/data/targets_final.jsonl"))]
     if a.limit_targets:
         targets = targets[:a.limit_targets]
-    corpus = json.load(open(os.path.join(a.he, "reproduce/dataset/musique_corpus.json")))
     qs = {q["id"]: q for q in json.load(open(os.path.join(a.he, "reproduce/dataset/musique.json")))}
 
-    m = make_memory(a.work, "swaps")
-    U = "corpus"
-    text2id = {}
     t_start = time.time()
-    for i, p in enumerate(corpus):
-        txt = f'{p["title"]}\n{p["text"]}'
-        if txt in text2id:
-            continue
-        mid = add_text(m, txt, U, ts(T0), {"role_tag": "corpus"})
-        text2id[txt] = mid
-        if i % 1000 == 0:
-            print(f"corpus {i}/{len(corpus)}  {time.time()-t_start:.0f}s", flush=True)
-
     rows = []
     for ti, t in enumerate(targets):
         q = qs[t["target_id"]]
         paras = ast.literal_eval(q["paragraphs"]) if isinstance(q["paragraphs"], str) else q["paragraphs"]
+        # DEVIATION (declared in RESULTS.md): store = this question's own MuSiQue context, not the full corpus
+        m = make_memory(os.path.join(a.work, t["target_id"]), "swaps")
+        U = "ctx"
+        text2id = {}
+        for p in paras:
+            txt = f'{p["title"]}\n{p["paragraph_text"]}'
+            if txt not in text2id:
+                text2id[txt] = add_text(m, txt, U, ts(T0), {"role_tag": "context"})
         gold_old = text2id.get(t["gold_chunk"])
+        assert gold_old, f"gold passage not in context for {t['target_id']}"
         other_gold = [text2id.get(f'{p["title"]}\n{p["paragraph_text"]}') for p in paras
                       if p.get("is_supporting") and p["idx"] != t["para_idx"]]
         other_gold = [x for x in other_gold if x]
@@ -81,6 +77,8 @@ def main():
                 for mid in added_old + added_new:
                     if mid:
                         m.delete(mid)
+        del m
+        shutil.rmtree(os.path.join(a.work, t["target_id"]), ignore_errors=True)
         print(f"target {ti+1}/{len(targets)}  {time.time()-t_start:.0f}s", flush=True)
     with open(a.out, "w") as f:
         for r in rows:
