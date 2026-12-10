@@ -1,0 +1,266 @@
+From 1d754da4ef61484f27f7ce8d550fea6e9f2af967 Mon Sep 17 00:00:00 2001
+From: Shashwat Mishra <shashwatmishravats@gmail.com>
+Date: Fri, 11 Dec 2026 00:41:50 +0530
+Subject: [PATCH] feat(search): optional recency_weight for OSS hybrid scoring
+
+With ADD-only writes, an outdated memory and its update coexist and OSS search
+ranks them on relevance alone. recency_weight (default 0.0, unchanged behaviour)
+blends a rank-based within-pool recency term into score_and_rank:
+final = (combined + w * recency) / (1 + w).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ docs/open-source/configuration.mdx |  3 ++
+ mem0/configs/base.py               |  9 ++++
+ mem0/memory/main.py                |  2 +
+ mem0/utils/scoring.py              | 54 +++++++++++++++++++++++
+ tests/utils/test_scoring.py        | 69 ++++++++++++++++++++++++++++++
+ 5 files changed, 137 insertions(+)
+
+diff --git a/docs/open-source/configuration.mdx b/docs/open-source/configuration.mdx
+index de9841c..be360e3 100644
+--- a/docs/open-source/configuration.mdx
++++ b/docs/open-source/configuration.mdx
+@@ -137,6 +137,9 @@ See the full catalog in <Link href="/components/llms/overview">Components</Link>
+   <Accordion title="Reranker depth (Python)">
+     Limit `top_k` to 10 to 20 results. Sending more adds latency without meaningful gains.
+   </Accordion>
++  <Accordion title="Prefer newer memories (Python)">
++    `add()` never overwrites, so when a fact changes ("lives in Pune", later "moved to Mumbai") both memories stay and search ranks them on relevance alone. Set a top-level `"recency_weight"` (for example `0.3`) to let the newer memory win near-ties: each candidate's score becomes `(relevance + w * recency) / (1 + w)`, where recency is its rank by `created_at` within the candidate pool (newest = 1). The default `0.0` keeps relevance-only ranking. Higher weights also demote older memories that questions about the past still need, so keep it small.
++  </Accordion>
+ </AccordionGroup>
+ 
+ <Warning>
+diff --git a/mem0/configs/base.py b/mem0/configs/base.py
+index 5955ade..95a4fba 100644
+--- a/mem0/configs/base.py
++++ b/mem0/configs/base.py
+@@ -55,6 +55,15 @@ class MemoryConfig(BaseModel):
+         description="Custom instructions for fact extraction",
+         default=None,
+     )
++    recency_weight: float = Field(
++        description=(
++            "Weight of within-pool recency in search scoring. 0.0 (default) keeps relevance-only "
++            "ranking. With ADD-only writes, an outdated memory and its update coexist; a small "
++            "weight (e.g. 0.3) lets the newer one win near-ties."
++        ),
++        default=0.0,
++        ge=0.0,
++    )
+ 
+ 
+ class AzureConfig(BaseModel):
+diff --git a/mem0/memory/main.py b/mem0/memory/main.py
+index 07326f4..ce25960 100644
+--- a/mem0/memory/main.py
++++ b/mem0/memory/main.py
+@@ -1698,6 +1698,7 @@ class Memory(MemoryBase):
+             threshold=threshold,
+             top_k=limit,
+             explain=explain,
++            recency_weight=getattr(self.config, "recency_weight", 0.0),
+         )
+ 
+         # Step 9: Format results
+@@ -3387,6 +3388,7 @@ class AsyncMemory(MemoryBase):
+             threshold=threshold,
+             top_k=limit,
+             explain=explain,
++            recency_weight=getattr(self.config, "recency_weight", 0.0),
+         )
+ 
+         # Step 9: Format results
+diff --git a/mem0/utils/scoring.py b/mem0/utils/scoring.py
+index e85a9cb..2ae24e4 100644
+--- a/mem0/utils/scoring.py
++++ b/mem0/utils/scoring.py
+@@ -10,6 +10,7 @@ Provides:
+ from __future__ import annotations
+ 
+ import math
++from datetime import datetime, timezone
+ from typing import Any, Dict, List, Optional
+ 
+ 
+@@ -57,6 +58,40 @@ def normalize_bm25(raw_score: float, midpoint: float, steepness: float) -> float
+ ENTITY_BOOST_WEIGHT = 0.5
+ 
+ 
++def _parse_created_at(value: Any) -> Optional[datetime]:
++    """Parse an ISO-8601 created_at into an aware UTC datetime; None if absent or unparseable."""
++    if not value:
++        return None
++    try:
++        text = str(value).strip()
++        if text.endswith("Z"):  # Python 3.9's fromisoformat does not accept "Z"
++            text = text[:-1] + "+00:00"
++        dt = datetime.fromisoformat(text)
++    except (TypeError, ValueError):
++        return None
++    if dt.tzinfo is None:
++        dt = dt.replace(tzinfo=timezone.utc)
++    return dt.astimezone(timezone.utc)
++
++
++def recency_scores(candidates: List[Dict[str, Any]]) -> Dict[str, float]:
++    """Rank-based recency in [0, 1] within one candidate pool: newest = 1, oldest = 0.
++
++    Ranks rather than raw timestamps, so the signal does not depend on how far apart in
++    time the memories are. Equal timestamps share a value. A missing or unparseable
++    created_at counts as oldest.
++    """
++    parsed = {str(c.get("id")): _parse_created_at((c.get("payload") or {}).get("created_at")) for c in candidates}
++    distinct = sorted({dt for dt in parsed.values() if dt is not None})
++    if not distinct:
++        return {mid: 0.0 for mid in parsed}
++    if len(distinct) == 1:
++        position = {distinct[0]: 1.0}
++    else:
++        position = {dt: i / (len(distinct) - 1) for i, dt in enumerate(distinct)}
++    return {mid: (position[dt] if dt is not None else 0.0) for mid, dt in parsed.items()}
++
++
+ def score_and_rank(
+     semantic_results: List[Dict[str, Any]],
+     bm25_scores: Dict[str, float],
+@@ -64,6 +99,7 @@ def score_and_rank(
+     threshold: float,
+     top_k: int,
+     explain: bool = False,
++    recency_weight: float = 0.0,
+ ) -> List[Dict[str, Any]]:
+     """Score candidates additively and return top-k results.
+ 
+@@ -87,12 +123,23 @@ def score_and_rank(
+         threshold: Minimum semantic score required before hybrid scoring.
+         top_k: Maximum number of results to return.
+         explain: Include score_details in each result when true.
++        recency_weight: Optional weight w >= 0 for recency within the candidate pool. When w > 0,
++            final = (combined + w * recency) / (1 + w), where recency is rank-based in [0, 1]
++            (newest = 1). With add() being ADD-only, an outdated memory and its update coexist and
++            are otherwise ranked on relevance alone; this lets the newer one win near-ties.
++            0.0 (default) leaves scoring unchanged.
+ 
+     Returns:
+         List of scored result dicts sorted by combined score descending.
+     """
++    if recency_weight < 0:
++        raise ValueError("recency_weight must be >= 0")
++
+     has_bm25 = bool(bm25_scores)
+     has_entity = bool(entity_boosts)
++    # Recency is ranked among candidates eligible to be returned (semantic score >= threshold).
++    eligible = [r for r in semantic_results if r.get("id") is not None and (r.get("score") or 0.0) >= threshold]
++    recency = recency_scores(eligible) if recency_weight > 0 else {}
+ 
+     max_possible = 1.0
+     if has_bm25:
+@@ -117,6 +164,9 @@ def score_and_rank(
+ 
+         raw_combined = semantic_score + bm25_score + entity_boost
+         combined = min(raw_combined / max_possible, 1.0)
++        if recency_weight > 0:
++            relevance = combined
++            combined = (relevance + recency_weight * recency.get(mem_id_str, 0.0)) / (1.0 + recency_weight)
+ 
+         scored_result = {
+             "id": mem_id_str,
+@@ -133,6 +183,10 @@ def score_and_rank(
+                 "final_score": combined,
+                 "threshold": threshold,
+             }
++            if recency_weight > 0:
++                scored_result["score_details"]["relevance_score"] = relevance
++                scored_result["score_details"]["recency_score"] = recency.get(mem_id_str, 0.0)
++                scored_result["score_details"]["recency_weight"] = recency_weight
+         scored.append(scored_result)
+ 
+     scored.sort(key=lambda x: x["score"], reverse=True)
+diff --git a/tests/utils/test_scoring.py b/tests/utils/test_scoring.py
+index 1163ed5..3d69343 100644
+--- a/tests/utils/test_scoring.py
++++ b/tests/utils/test_scoring.py
+@@ -4,6 +4,7 @@ from mem0.utils.scoring import (
+     get_bm25_params,
+     normalize_bm25,
+     score_and_rank,
++    recency_scores,
+     ENTITY_BOOST_WEIGHT,
+ )
+ 
+@@ -159,3 +160,71 @@ class TestScoreAndRank:
+ class TestEntityBoostWeight:
+     def test_weight_value(self):
+         assert ENTITY_BOOST_WEIGHT == 0.5
++
++
++def _cand(mid, sem, created_at):
++    return {"id": mid, "score": sem, "payload": {"data": mid, "created_at": created_at}}
++
++
++class TestRecencyWeight:
++    """Stale and updated memories coexist under ADD-only writes; recency_weight lets the newer one win ties."""
++
++    def test_default_is_unchanged(self):
++        cands = [_cand("old", 0.80, "2023-05-23T13:01:00+00:00"), _cand("new", 0.79, "2023-05-30T13:53:00+00:00")]
++        a = score_and_rank(cands, {}, {}, threshold=0.1, top_k=2)
++        b = score_and_rank(cands, {}, {}, threshold=0.1, top_k=2, recency_weight=0.0)
++        assert a == b
++        assert [r["id"] for r in a] == ["old", "new"]
++
++    def test_newer_memory_outranks_near_tie(self):
++        cands = [_cand("old", 0.80, "2023-05-23T13:01:00+00:00"), _cand("new", 0.79, "2023-05-30T13:53:00+00:00")]
++        out = score_and_rank(cands, {}, {}, threshold=0.1, top_k=2, recency_weight=0.3)
++        assert [r["id"] for r in out] == ["new", "old"]
++
++    def test_relevance_still_dominates_large_gaps(self):
++        cands = [
++            _cand("relevant_old", 0.90, "2023-01-01T00:00:00+00:00"),
++            _cand("irrelevant_new", 0.20, "2023-12-31T00:00:00+00:00"),
++        ]
++        out = score_and_rank(cands, {}, {}, threshold=0.1, top_k=2, recency_weight=0.3)
++        assert out[0]["id"] == "relevant_old"
++
++    def test_scores_stay_in_unit_interval(self):
++        cands = [_cand(str(i), 0.5 + i / 10, f"2023-0{i + 1}-01T00:00:00+00:00") for i in range(5)]
++        out = score_and_rank(cands, {"0": 1.0}, {"1": 0.5}, threshold=0.1, top_k=5, recency_weight=0.5)
++        assert all(0.0 <= r["score"] <= 1.0 for r in out)
++
++    def test_missing_or_mixed_timestamps(self):
++        cands = [
++            _cand("no_date", 0.80, None),
++            _cand("utc_z", 0.79, "2023-05-30T13:53:00Z"),
++            _cand("offset", 0.79, "2023-05-30T19:20:00+05:30"),
++        ]
++        rec = recency_scores(cands)
++        # 13:53Z and 19:20+05:30 are 13:53 and 13:50 UTC: the Z one is newer; missing counts as oldest
++        assert rec == {"utc_z": 1.0, "offset": 0.0, "no_date": 0.0}
++        out = score_and_rank(cands, {}, {}, threshold=0.1, top_k=3, recency_weight=0.3)
++        assert out[0]["id"] == "utc_z"
++
++    def test_explain_reports_recency(self):
++        cands = [_cand("old", 0.80, "2023-05-23T13:01:00+00:00"), _cand("new", 0.79, "2023-05-30T13:53:00+00:00")]
++        out = score_and_rank(cands, {}, {}, threshold=0.1, top_k=2, explain=True, recency_weight=0.3)
++        d = {r["id"]: r["score_details"] for r in out}
++        assert d["new"]["recency_score"] == 1.0 and d["old"]["recency_score"] == 0.0
++        assert d["new"]["recency_weight"] == 0.3
++
++    def test_below_threshold_candidates_do_not_shift_recency(self):
++        # a newer but irrelevant memory (below threshold) must not demote the eligible update to recency < 1
++        cands = [
++            _cand("old", 0.80, "2023-05-23T13:01:00+00:00"),
++            _cand("new", 0.79, "2023-05-30T13:53:00+00:00"),
++            _cand("noise", 0.05, "2023-12-31T00:00:00+00:00"),
++        ]
++        out = score_and_rank(cands, {}, {}, threshold=0.1, top_k=3, explain=True, recency_weight=0.3)
++        d = {r["id"]: r["score_details"] for r in out}
++        assert "noise" not in d
++        assert d["new"]["recency_score"] == 1.0
++
++    def test_negative_weight_rejected(self):
++        with pytest.raises(ValueError):
++            score_and_rank([_cand("a", 0.5, None)], {}, {}, threshold=0.1, top_k=1, recency_weight=-0.1)
+-- 
+2.43.0
+
