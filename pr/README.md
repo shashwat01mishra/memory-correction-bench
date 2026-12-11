@@ -31,5 +31,5 @@
 - **Rank-based, not time-decay.** Recency is a memory's rank by `created_at` among the eligible candidates (newest = 1). It needs no half-life parameter and does not depend on how far apart in time memories are. Cost: a memory one second newer gets the full step over its neighbour.
 - **Only eligible candidates are ranked** (semantic ≥ threshold). An irrelevant newer memory below the threshold cannot push the relevant update's recency below 1 (`test_below_threshold_candidates_do_not_shift_recency`).
 - **`(combined + w·rec) / (1 + w)`** keeps scores in [0, 1], which other code and users may rely on, and gives exactly the ranking tested in the experiment.
-- **Off by default.** Recency costs questions about the past (temporal oldest@10 −3.9 pts at w = 0.3, −7.8 at w = 0.5), so it is opt-in.
+- **Off by default.** Recency costs questions about the past: on the 9 knowledge-update questions that ask for an earlier value, w = 0.3 drops it from the top 5 in a third of cases (89 % → 56 %; see the correction in RESULTS.md). So it is opt-in.
 - **Missing `created_at` counts as oldest**; timezone offsets are normalised to UTC; `Z` suffix handled for Python 3.9.

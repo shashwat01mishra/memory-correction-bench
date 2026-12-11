@@ -14,8 +14,8 @@ Since the April 2026 algorithm, `add()` is ADD-only, so when a user's fact chang
 
 I measured what this does on LongMemEval-S (cleaned), retrieval only, `mem0ai 2.2.1` / `50d6f44`, one memory per user turn with `created_at` set from the session date:
 
-- On the 70 knowledge-update questions whose evidence spans ≥ 2 dates, **the older evidence turn outranks the update in 57 %** (95 % CI 46–69 %). The update is the top-1 result in 24 %.
-- The update is still in the top 5 for 96 %, so a reader LLM that weighs dates may often recover; what is wrong is the order. Callers that use `top_k=1`, or that trust rank, get the stale fact.
+- On the 56 knowledge-update questions that ask for the **current** value, **the older evidence turn outranks the update in 59 %** (95 % CI 46–71 %). The update is the top-1 result in 21 %.
+- The update is still in the top 5 for 98 %, so a reader LLM that weighs dates may often recover; what is wrong is the order. Callers that use `top_k=1`, or that trust rank, get the stale fact.
 - On 75 controlled fact swaps, each extra stale copy lowers the update's chance of reaching the top 5 (−9.3 pts from 1 to 3 copies, CI −12.7 to −6.3).
 
 Preregistration, code, raw per-query outputs (every candidate with its score components) and a fidelity check (offline re-ranking reproduces `search()` on 947/947 queries): https://github.com/shashwat01mishra/memory-correction-bench
@@ -28,7 +28,7 @@ An opt-in `MemoryConfig.recency_weight` (default `0.0`, behaviour unchanged). In
 m = Memory.from_config({..., "recency_weight": 0.3})
 ```
 
-Measured at `w = 0.3`: stale-wins 57 % → 16 %, update top-1 24 % → 47 %. Cost: on the 127 temporal-reasoning questions, the oldest evidence turn is in the top 10 slightly less often (85.8 % → 81.9 %, −3.9 pts, CI −7.9 to 0.0), which is why it should stay opt-in.
+Measured at `w = 0.3`: stale-wins 59 % → 13 %, update top-1 21 % → 50 %. **Cost:** on the 9 knowledge-update questions that ask for the *earlier* value ("my previous personal best"), that value falls out of the top 5 in a third of cases (89 % → 56 %; small n, wide interval). Recency is a trade-off, which is why it should stay opt-in and small.
 
 I have a patch ready (scoring + config + both sync/async call sites, 8 unit tests, one docs entry) and can open a PR if this is accepted.
 

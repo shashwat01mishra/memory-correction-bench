@@ -2,9 +2,29 @@
 
 Preregistration: commit `3d30832` (pushed 2026-12-10 21:48 IST, before any data was loaded). Run 2026-12-10/11. `mem0ai 2.2.1` (source `50d6f44`), Qdrant local, `all-MiniLM-L6-v2`, no LLM calls. Every number below is from `work/lme.jsonl` (197 questions) and `work/swaps.jsonl` (750 query cells), produced by `mcb/run_lme.py` and `mcb/run_swaps.py` and summarised by `mcb/report.py`. Intervals: paired bootstrap over questions, 10 000 resamples, seed 0.
 
+> ## Correction — 2026-12-11 (read this first)
+>
+> **The preregistered stale-wins metric was mis-specified for 14 of the 70 knowledge-update questions.** It treated the latest-dated evidence as the answer for every question, but LongMemEval's knowledge-update category also contains questions that ask for the **earlier** value ("What was my *previous* personal best?", "*before* I got the Air Fryer": 9 questions) or need **both** values ("How often previously? How often now?": 5). For those, the older evidence ranking first is not a failure. The error was found while designing the reader study, not by inspecting rankings.
+>
+> **Fix:** every KU question was labelled CURRENT / PAST / BOTH from its wording and gold answer only, and the labels were committed and pushed (`95ccd8b`, `results/ku_labels.json`) **before** re-analysis. The tables below are unchanged as originally run; the corrected numbers are these:
+>
+> | arm | CURRENT (n = 56): stale-wins | CURRENT: update at top-1 | CURRENT: update in top-5 | PAST (n = 9): earlier value in top-5 |
+> |---|---|---|---|---|
+> | A0 semantic | 58.9 [46.4, 71.4] | 17.9 [8.9, 28.6] | 73.2 [60.7, 83.9] | 55.6 [22.2, 88.9] |
+> | **A1 Mem0** | **58.9 [46.4, 71.4]** | **21.4 [10.7, 32.1]** | 98.2 [94.6, 100.0] | **88.9 [66.7, 100.0]** |
+> | A2 no entity | 58.9 [46.4, 71.4] | 17.9 [8.9, 28.6] | 89.3 [80.4, 96.4] | 88.9 [66.7, 100.0] |
+> | A3 recency 0.1 | 30.4 [17.9, 42.9] | 37.5 [25.0, 50.0] | 98.2 [94.6, 100.0] | 88.9 [66.7, 100.0] |
+> | **A3 recency 0.3** | **12.5 [5.4, 21.4]** | **50.0 [37.5, 62.5]** | 98.2 [94.6, 100.0] | **55.6 [22.2, 88.9]** |
+> | A3 recency 0.5 | 7.1 [1.8, 14.3] | 50.0 [37.5, 62.5] | 98.2 [94.6, 100.0] | 44.4 [11.1, 77.8] |
+> | A4 collapse 0.90 | 58.9 [46.4, 71.4] | 21.4 [10.7, 32.1] | 94.6 [87.5, 100.0] | 88.9 [66.7, 100.0] |
+>
+> Paired, A3 (0.3) − A1: CURRENT stale-wins −46.4 pts [−58.9, −33.9]; CURRENT top-1 +28.6 [+16.1, +41.1]; **PAST earlier-value-in-top-5 −33.3 [−66.7, 0.0]**. Entity boost on CURRENT: 0.0 [−5.4, +5.4].
+>
+> **What changes in the conclusions.** H1a (entrenchment exists) holds and slightly strengthens: 58.9 % on the questions where it is the right metric. H2 is unchanged (fail). **The cost of recency was understated.** The temporal-reasoning control (−3.9 pts) was the wrong place to look; on the knowledge-update questions that ask for the earlier value, recency 0.3 drops it from Mem0's top 5 in a third of cases (n = 9, wide interval). Recency is a real trade-off, not a near-free fix, and the "one paragraph" summary below overstates it. The controlled swaps (D2) are unaffected.
+
 ![headline](results/fig_headline.png)
 
-## In one paragraph
+## In one paragraph (as originally written — see the correction above)
 
 When a user's fact changes, open-source Mem0 keeps both versions (ADD-only since April 2026) and ranks them by relevance alone. On LongMemEval's natural knowledge updates, **the outdated statement outranks the update in 57 % of questions** [46, 69], and the update is Mem0's single top result only 24 % of the time. On controlled swaps, **each extra stale copy costs corrections** (correction@5 −9.3 pts from 1 to 3 copies [−12.7, −6.3]), a penalty of the same size as the one measured for HippoRAG 2 (−11.7) in `hipporag-entrenchment`. A one-line recency term in `score_and_rank` (weight 0.3) cuts stale-wins to 16 % [7, 24] and doubles the update's top-1 rate (24 % → 47 %), at a borderline cost to retrieving the *oldest* evidence for temporal questions (−3.9 pts [−7.9, 0.0]). Entity boosting, which I predicted would amplify the effect, does not. Claim-collapse removes stale copies on controlled data but fails on real chat data, because near-duplicate turns are not the same claim.
 
