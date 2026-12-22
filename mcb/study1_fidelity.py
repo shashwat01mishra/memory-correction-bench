@@ -1,4 +1,4 @@
-"""Study 1 fidelity check (see FIDELITY_PLAN.md). D2 part.
+"""Study 1 fidelity check (see FIDELITY_PLAN.md and STUDY1_FIDELITY_NOTES.md).
 
 Reference = the response returned by Mem0's public, unpatched Memory.search().
 Must not import mcb.store, mcb.run_swaps or mcb.run_lme: they patch Mem0's scorer.
@@ -6,8 +6,12 @@ Must not import mcb.store, mcb.run_swaps or mcb.run_lme: they patch Mem0's score
   python -B -m mcb.study1_fidelity d2 --limit 1     # time the first target
   python -B -m mcb.study1_fidelity d2               # all 75; finished targets are skipped
   python -B -m mcb.study1_fidelity compare-d2
+  python -B -m mcb.study1_fidelity d1 --limit 3     # time three questions
+  python -B -m mcb.study1_fidelity d1               # all 197; finished questions are skipped
+  python -B -m mcb.study1_fidelity compare-d1
+  python -B -m mcb.study1_fidelity verdict
 """
-import argparse, ast, gzip, hashlib, json, logging, os, platform, shutil, sys, time
+import argparse, ast, gzip, hashlib, json, logging, os, platform, re, shutil, sys, time
 from datetime import datetime, timedelta, timezone
 from importlib.metadata import version
 from pathlib import Path
@@ -21,6 +25,9 @@ MUSIQUE = SIB / "reproduce/dataset/musique.json"
 HF_REPO = Path.home() / ".cache/huggingface/hub/models--sentence-transformers--all-MiniLM-L6-v2"
 EMBED_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
 EMBED_REV = "1110a243fdf4706b3f48f1d95db1a4f5529b4d41"
+LME = WORK / "data/longmemeval_s_cleaned.json"
+LME_REV = "98d7416c24c778c2fee6e6f3006e7a073259d48f"
+LME_SHA = "d6f21ea9d60a0d56f34a05b609c79c88a451d2ae03597821ea3d5a9678c3a442"
 N_GRID, K_GRID = (1, 3), (0, 1, 2, 3, 5)
 T0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
 USER = "ctx"
@@ -276,9 +283,197 @@ def compare_d2():
     print(json.dumps(compare(cells, archive, lambda c: (c["target_id"], c["n"], c["k"])), indent=1))
 
 
+# ---------- D1 ----------
+
+def raw(name):
+    with gzip.open(ROOT / f"results/raw/{name}.jsonl.gz", "rt") as f:
+        return [json.loads(line) for line in f]
+
+
+def parse_date(s):
+    """Same as mcb/run_lme.py parse_date."""
+    return datetime(*map(int, re.match(r"(\d{4})/(\d{2})/(\d{2})\s*\(\w+\)\s*(\d{2}):(\d{2})", s).groups()), tzinfo=timezone.utc)
+
+
+def run_question(kind, q, log):
+    """Same writes as mcb/run_lme.py: one memory per non-empty user turn, one store per question."""
+    start = time.perf_counter()
+    first_warning = len(log.rows)
+    user = q["question_id"]
+    wd = WORK / "d1" / user
+    m = make_memory(wd, "lme")
+    sec = {"init": time.perf_counter() - start}
+    b = time.perf_counter()
+    ev, adds = [], 0
+    for sid, date, sess in zip(q["haystack_session_ids"], q["haystack_dates"], q["haystack_sessions"]):
+        for ti, turn in enumerate(sess):
+            if turn["role"] != "user" or not turn["content"].strip():
+                continue
+            when = (parse_date(date) + timedelta(seconds=ti)).isoformat()
+            mid = add_text(m, turn["content"], when,
+                           {"sid": sid, "turn": ti, "has_answer": bool(turn.get("has_answer"))}, user)
+            adds += bool(mid)
+            if mid and turn.get("has_answer"):
+                ev.append({"id": mid, "date": when, "sid": sid})
+    sec["build"] = time.perf_counter() - b
+    row = {"qid": user, "kind": kind, "store_size": adds, "evidence": ev}
+    try:
+        row.update(three_calls(m, q["question"], user))
+    except Exception as e:  # counts as a mismatch, never dropped
+        row["error"] = f"{type(e).__name__}: {e}"
+    prov = {**provenance(m), "longmemeval": {"revision": LME_REV, "sha256": LME_SHA}}
+    m.vector_store.client.close()
+    del m
+    shutil.rmtree(wd, ignore_errors=True)
+    sec["total"] = time.perf_counter() - start
+    return {"qid": user, "finished": datetime.now(timezone.utc).isoformat(), "seconds": sec,
+            "warnings": log.rows[first_warning:], "provenance": prov, "cells": [row]}
+
+
+def run_d1(limit):
+    """Archived question order. Prints timing and errors only."""
+    setup_env()
+    if sha(LME) != LME_SHA:
+        raise SystemExit("LongMemEval file hash differs")
+    log = WarningLog()
+    logging.getLogger().addHandler(log)
+    qs = {q["question_id"]: q for q in json.load(open(LME))}
+    todo = [(r["kind"], r["qid"]) for r in raw("lme")]
+    out = OUT / "d1"
+    out.mkdir(parents=True, exist_ok=True)
+    for i, (kind, qid) in enumerate(todo[:limit or None], 1):
+        path = out / f"{qid}.json"
+        if path.exists():
+            print(f"{i}/{len(todo)} already saved", flush=True)
+            continue
+        res = run_question(kind, qs[qid], log)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(res))
+        tmp.replace(path)
+        print(f"{i}/{len(todo)} {qid} {res['seconds']['total']:.1f}s memories={res['cells'][0]['store_size']} "
+              f"errors={int('error' in res['cells'][0])} warnings={len(res['warnings'])}", flush=True)
+
+
+def saved(part, keys, key):
+    """Saved cells in archived order."""
+    cells = {key(c): c for p in (OUT / part).glob("*.json") for c in json.loads(p.read_text())["cells"]}
+    return [cells[k] for k in keys if k in cells]
+
+
+d1_key = lambda c: c["qid"]
+d2_key = lambda c: (c["target_id"], c["n"], c["k"])
+
+
+def store_check(cells, archive, tol=1e-5):
+    """BM25 depends on store-wide document counts, so it also tests unsaved memories (indirectly)."""
+    res = {"questions": 0, "same_pool": 0, "bm25_all_within_tol": 0, "tol": tol,
+           "max_abs_diff": {"sem": 0.0, "bm25": 0.0, "ent": 0.0}, "differs": []}
+    for c in cells:
+        if "error" in c:
+            continue
+        group = lambda rows: sorted((r["text"], r["created_at"], r["sem"], r["bm25"], r["ent"]) for r in rows)
+        new = group(r for r in c["asrun"]["cands"] if r["sem"] >= c["asrun"]["threshold"])
+        old = group(archive[c["qid"]]["pool"])
+        res["questions"] += 1
+        a, b = {}, {}
+        for rows, d in ((new, a), (old, b)):
+            for t, when, *v in rows:
+                d.setdefault((t, when), []).append(v)
+        same = {k: len(v) for k, v in a.items()} == {k: len(v) for k, v in b.items()}
+        res["same_pool"] += same
+        worst = {"sem": 0.0, "bm25": 0.0, "ent": 0.0}
+        for k in a.keys() & b.keys():
+            for x, y in zip(a[k], b[k]):
+                for j, name in enumerate(worst):
+                    worst[name] = max(worst[name], abs(x[j] - y[j]))
+        for name in worst:
+            res["max_abs_diff"][name] = max(res["max_abs_diff"][name], worst[name])
+        ok = worst["bm25"] <= tol
+        res["bm25_all_within_tol"] += ok
+        if not (same and ok):
+            res["differs"].append({"qid": c["qid"], "same_pool": same, "worst": worst})
+    return res
+
+
+def compare_d1():
+    archive = {r["qid"]: r for r in raw("lme")}
+    cells = saved("d1", list(archive), d1_key)
+    print(json.dumps({"compare": compare(cells, archive, d1_key), "store_check": store_check(cells, archive)}, indent=1))
+
+
+# ---------- verdict ----------
+
+def h1a(rows, mode):
+    """rows: [{qid, evidence, top}] in archived order; top = ranked ids, at most 10."""
+    from mcb.analyze import boot_mean, split_evidence
+    labels = {r["qid"]: r["label"] for r in json.load(open(ROOT / "results/ku_labels.json"))["questions"]}
+    stale, undecided = {}, []
+    for r in rows:
+        old, new = split_evidence(r["evidence"], mode)
+        rank = lambda items: next((i for i, x in enumerate(r["top"]) if x in {e["id"] for e in items}), float("inf"))
+        a, b = rank(old), rank(new)
+        if a == b:  # neither is in the top 10
+            undecided.append(r["qid"])
+        else:
+            stale[r["qid"]] = float(a < b)
+    cur = [v for q, v in stale.items() if labels[q] == "CURRENT"]
+    return {"all": {"stale": sum(stale.values()), "n": len(stale), "mean_ci": boot_mean(list(stale.values()))},
+            "current_only_exploratory": {"stale": sum(cur), "n": len(cur), "mean_ci": boot_mean(cur)},
+            "undecided": undecided}
+
+
+def h1c(rows):
+    """rows: [{key, old_ids, new_ids, top}]. n=3 minus n=1, k>=1 pooled, whole targets resampled."""
+    from mcb.analyze import target_bootstrap
+    m = {}
+    for r in rows:
+        top5 = r["top"][:5]
+        m[r["key"]] = (float(any(i in top5 for i in r["new_ids"])), float(sum(i in top5 for i in r["old_ids"])))
+    targets = sorted({t for t, _, _ in m})
+    out = {"targets": len(targets)}
+    for j, name in enumerate(("correction@5", "contamination@5")):
+        pairs = {(t, k): (m[t, 1, k][j], m[t, 3, k][j]) for t in targets for k in K_GRID if k}
+        out[name] = {"n1": sum(a for a, _ in pairs.values()) / len(pairs), "n3": sum(b for _, b in pairs.values()) / len(pairs),
+                     "diff_ci": target_bootstrap({key: b - a for key, (a, b) in pairs.items()}, targets)}
+    return out
+
+
+def archived_top(r):
+    return [p["id"] for p in sorted(r["pool"], key=lambda p: p["mem0_score"], reverse=True)[:K]]
+
+
+def old_numbers():
+    ku = [{"qid": r["qid"], "evidence": r["evidence"], "top": archived_top(r)} for r in raw("lme") if r["kind"] == "KU"]
+    sw = [{"key": d2_key(r), "old_ids": r["old_ids"], "new_ids": r["new_ids"], "top": archived_top(r)} for r in raw("swaps")]
+    return {"H1a_calendar": h1a(ku, "calendar"), "H1a_timestamp": h1a(ku, "timestamp"), "H1c": h1c(sw)}
+
+
+def verdict():
+    lme, swaps = raw("lme"), raw("swaps")
+    d1 = saved("d1", [r["qid"] for r in lme], d1_key)
+    d2 = saved("d2", [d2_key(r) for r in swaps], d2_key)
+    if len(d1) != 197 or len(d2) != 750:
+        raise SystemExit(f"incomplete: D1 {len(d1)}/197, D2 {len(d2)}/750")
+    a = compare(d1, {r["qid"]: r for r in lme}, d1_key)
+    b = compare(d2, {d2_key(r): r for r in swaps}, d2_key)
+    total = {k: a[k] + b[k] for k in ("A_asrun", "A_literal", "A2_control", "B_search_vs_archive", "B_newA1_vs_archive", "errors")}
+    top = lambda c: [r["id"] for r in c["public"]["results"]] if "public" in c else []
+    ku = [{"qid": c["qid"], "evidence": c["evidence"], "top": top(c)} for c in d1 if c["kind"] == "KU"]
+    sw = [{"key": d2_key(c), "old_ids": c["old_ids"], "new_ids": c["new_ids"], "top": top(c)} for c in d2]
+    res = {"queries": 947, "pass_bar": 938, "matches": total,
+           "as_run": "PASS" if total["A_asrun"] >= 938 else "FAIL",
+           "limit_240": "PASS" if total["A_literal"] >= 938 else "FAIL",
+           "from_public_search": {"H1a_calendar": h1a(ku, "calendar"), "H1a_timestamp": h1a(ku, "timestamp"), "H1c": h1c(sw)},
+           "from_archive": old_numbers()}
+    (OUT / "verdict.json").write_text(json.dumps({**res, "D1": a, "D2": b, "D1_store_check": store_check(
+        d1, {r["qid"]: r for r in lme})}, indent=1) + "\n")
+    print(json.dumps(res, indent=1))
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("step", choices=["d2", "compare-d2"])
+    ap.add_argument("step", choices=["d2", "compare-d2", "d1", "compare-d1", "verdict"])
     ap.add_argument("--limit", type=int, default=0)
     a = ap.parse_args()
-    run_d2(a.limit) if a.step == "d2" else compare_d2()
+    {"d2": lambda: run_d2(a.limit), "compare-d2": compare_d2, "d1": lambda: run_d1(a.limit),
+     "compare-d1": compare_d1, "verdict": verdict}[a.step]()
