@@ -60,6 +60,9 @@ def _capturing_score_and_rank(semantic_results, bm25_scores, entity_boosts, thre
                                 top_k=len(semantic_results) + 1, explain=True)
     _CAPTURE["pool"] = full
     out = _orig_score_and_rank(semantic_results, bm25_scores, entity_boosts, threshold, top_k, explain)
+    # NOTE (2026-12-22): these IDs come from inside Mem0's scorer, not from what search() returned,
+    # so the original fidelity check that compared A1 with them was circular.
+    # For the check against public search() responses, see mcb/study1_fidelity.py.
     _CAPTURE["mem0_ids"] = [r["id"] for r in out]
     return out
 

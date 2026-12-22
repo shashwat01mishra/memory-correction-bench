@@ -29,4 +29,4 @@ D2 ran with `mcb/study1_fidelity.py` SHA-256 `298e364d...` (`2bb7734`). The D1 v
 - **How strong each version was:** the as-run check could hardly fail (see the plan). The limit-240 call changed BM25 scores in only 3 of 197 D1 questions, for 8 candidates, so the two versions rarely had a chance to disagree.
 - **Not publicly timestamped:** the plan was committed locally before the run and published afterwards. Its pre-run date rests on the local commit. The hashes in this file (`da07010`, `2bb7734`) are the original local ones; the published commits are cherry-picks that name them.
 - **`RESULTS.md`** is corrected on this branch, including the D1 command.
-- **`mcb/store.py`** is unchanged, so its saved `mem0_ids` still come from the scorer hook. Use `mcb/study1_fidelity.py` for any fidelity claim.
+- **`mcb/store.py`** has a new comment but no code change, so its saved `mem0_ids` still come from the scorer hook. Use `mcb/study1_fidelity.py` for any fidelity claim.

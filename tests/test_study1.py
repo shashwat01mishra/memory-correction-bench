@@ -86,6 +86,12 @@ class DocumentTests(unittest.TestCase):
             row = next(x for x in self.replay.splitlines() if x.startswith(f'| {label} |'))
             self.assertIn(row.strip('|').split('|')[2].strip().replace(' [', f'{unit} ['), plain)
 
+    def test_figure_uses_corrected_intervals(self):
+        from mcb.fig_headline import values
+        d1, swaps, _ = values()
+        self.assertEqual(d1[0], (57.1, 45.7, 68.6))
+        self.assertEqual(swaps, [(55.2, 45.5, 64.7), (0.0, 0.0, 0.0), (1.4, 0.0, 4.4)])
+
     def test_no_old_d2_interval_outside_correction_note(self):
         body = self.results.split('> ## Correction — 2026-12-11')[1].replace('−', '-').replace('+', '')
         d2 = self.replay.split('## D2 target-level bootstrap')[1].split('A1 fixed-cell')[0]

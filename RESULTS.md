@@ -37,7 +37,7 @@ Preregistration: commit `3d30832` (pushed 2026-12-10 21:48 IST, before any data 
 
 ![headline](results/fig_headline.png)
 
-*The middle panel still shows the old, too-narrow D2 error bars. Corrected intervals: Mem0 55.2 % [45.5, 64.7], recency 0.3 0.0 % [0.0, 0.0], collapse 1.4 % [0.0, 4.4].*
+*Redrawn 2026-12-22 with corrected intervals for the controlled swaps (middle panel; whole targets resampled): Mem0 55.2 % [45.5, 64.7], recency 0.3 0.0 % [0.0, 0.0], collapse 1.4 % [0.0, 4.4]. Bar heights are unchanged. Drawn by `mcb/fig_headline.py`.*
 
 ## In one paragraph (D2 sentence corrected 2026-12-22; for recency, see the 2026-12-11 correction)
 
