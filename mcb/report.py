@@ -1,150 +1,181 @@
-"""Turn work/*.jsonl into RESULTS numbers + charts. Decision rules are those of PREREGISTRATION.md."""
-import json, sys
-import numpy as np
-import matplotlib
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
+"""Reproduce Study 1 from immutable gzip archives, including legacy comparisons."""
+import argparse
+import json
+from pathlib import Path
 
-from mcb.analyze import lme_table, swaps_table, fidelity, boot_mean, paired, fmt
+import numpy as np
+
+from mcb.analyze import (boot_mean, fidelity, fmt, lme_metrics, load, paired_questions,
+                         prepare_embeddings, ranked, swaps_table,
+                         target_bootstrap, validate_grid, interval, verify_swap_texts)
 from mcb.arms import ARMS
 
-INK, ALLOC, TEAL, GREY = "#1b2236", "#e8664f", "#2a9d8f", "#8f98ab"
-plt.rcParams.update({"font.family": "DejaVu Sans", "font.size": 9.5, "axes.spines.top": False, "axes.spines.right": False})
+ROOT = Path(__file__).resolve().parents[1]
+A1, A2, A3, A4 = 'A1_mem0', 'A2_no_entity', 'A3_recency_0.3', 'A4_collapse_0.90'
 
 
-def load(p):
-    return [json.loads(l) for l in open(p)]
+def summary(records, metric):
+    return boot_mean([r[metric] for r in records.values() if np.isfinite(r[metric])])
 
 
-def lme_section(rows, out):
-    fo, fn = fidelity(rows)
-    T = lme_table(rows)
-    ku, tr = T["KU"], T["TR"]
-    L = [f"### D1 — LongMemEval-S cleaned\n", f"Questions: {sum(r['kind']=='KU' for r in rows)} knowledge-update, {sum(r['kind']=='TR' for r in rows)} temporal-reasoning.  ",
-         f"**Fidelity:** offline A1 reproduces Mem0's own top-10 for {fo}/{fn} queries ({100*fo/fn:.1f} %).\n",
-         "| arm | KU stale-wins | KU new@1 | KU new@5 | KU new@10 | TR evidence@10 | TR oldest@10 |", "|---|---|---|---|---|---|---|"]
-    for a in ARMS:
-        L.append(f"| {a} | {fmt(boot_mean(ku[a]['stale_wins']))} (n={len(ku[a]['stale_wins'])}) | {fmt(boot_mean(ku[a]['new@1']))} | {fmt(boot_mean(ku[a]['new@5']))} | "
-                 f"{fmt(boot_mean(ku[a]['new@10']))} | {fmt(boot_mean(tr[a]['evidence@10']))} | {fmt(boot_mean(tr[a]['oldest@10']))} |")
-    V = {}
-    sw = boot_mean(ku["A1_mem0"]["stale_wins"])
-    V["H1a"] = (sw[1] > 0.10, f"A1 stale-wins {fmt(sw)}; rule: CI lower bound > 10 %")
-    hi, lo = ku["A1_mem0"]["dose_hi"], ku["A1_mem0"]["dose_lo"]
-    if len(hi) >= 3 and len(lo) >= 3:
-        rng = np.random.default_rng(0)
-        bs = [rng.choice(hi, len(hi)).mean() - rng.choice(lo, len(lo)).mean() for _ in range(10000)]
-        d = (np.mean(hi) - np.mean(lo), np.percentile(bs, 2.5), np.percentile(bs, 97.5))
-        V["H1b"] = (d[1] > 0, f"more-old-than-new (n={len(hi)}) minus rest (n={len(lo)}): {fmt(d)} pts; rule: CI excludes 0 (above)")
-    else:
-        V["H1b"] = (None, f"untestable: only {len(hi)} questions have more old than new evidence turns")
-    # H2 (D1 part): paired over questions present in both lists (same questions, same filter)
-    d2 = paired(ku["A1_mem0"]["stale_wins"], ku["A2_no_entity"]["stale_wins"])
-    V["H2_D1"] = d2
-    d3a = paired(ku["A3_recency_0.3"]["new@5"], ku["A1_mem0"]["new@5"])
-    d3b = paired(tr["A3_recency_0.3"]["oldest@10"], tr["A1_mem0"]["oldest@10"])
-    V["H3"] = (d3a[1] > 0 and d3b[2] < 0, f"KU new@5 {fmt(d3a)} pts (rule CI>0); TR oldest@10 {fmt(d3b)} pts (rule CI<0)")
-    d4b = paired(ku["A4_collapse_0.90"]["new@5"], ku["A1_mem0"]["new@5"])
-    V["H4b"] = (d4b[1] <= 0 <= d4b[2], f"KU new@5 A4−A1 {fmt(d4b)} pts; predicted: CI includes 0")
-    d4c = paired(tr["A4_collapse_0.90"]["oldest@10"], tr["A1_mem0"]["oldest@10"])
-    V["H4c"] = (d4c[2] >= 0, f"TR oldest@10 A4−A1 {fmt(d4c)} pts; rule: upper bound ≥ 0")
-    # chart
-    arms = ["A0_semantic", "A1_mem0", "A2_no_entity", "A3_recency_0.3", "A4_collapse_0.90"]
-    lab = ["semantic\nonly", "Mem0\n(default)", "Mem0\nno entity", "Mem0 +\nrecency 0.3", "Mem0 +\ncollapse"]
-    fig, axs = plt.subplots(1, 2, figsize=(8.6, 3.1))
-    for ax, (vals, title, col) in zip(axs, [([ku[a]["stale_wins"] for a in arms], "knowledge updates: stale evidence\noutranks the update (lower is better)", ALLOC),
-                                           ([tr[a]["oldest@10"] for a in arms], "temporal questions: oldest evidence\nin top 10 (higher is better)", TEAL)]):
-        ms = [boot_mean(v) for v in vals]
-        ax.bar(lab, [m[0] * 100 for m in ms], color=[GREY, col, col, col, col], width=.6,
-               yerr=[[100 * (m[0] - m[1]) for m in ms], [100 * (m[2] - m[0]) for m in ms]], capsize=3, ecolor=INK)
-        for i, m in enumerate(ms):
-            ax.text(i, m[2] * 100 + 2, f"{m[0]*100:.0f}%", ha="center", fontsize=9, fontweight="bold", color=INK)
-        ax.set_title(title, fontsize=9.5, color=INK); ax.set_ylim(0, 105); ax.tick_params(axis="x", labelsize=8)
-    plt.tight_layout(); plt.savefig(out + "/fig_lme.png", dpi=160); plt.close()
-    return "\n".join(L), V, T
+def select(records, ids):
+    return {q: r for q, r in records.items() if q in ids}
 
 
-def swaps_section(rows, out):
-    fo, fn = fidelity(rows)
-    S = swaps_table(rows)
-    keys = sorted(S["A1_mem0"])
-    def pooled(arm, metric_idx, n=None, kmin=1):
-        return [S[arm][key][metric_idx] for key in keys if key[2] >= kmin and (n is None or key[1] == n)]
-    L = ["### D2 — 75 controlled swaps (hipporag-entrenchment grid)\n",
-         f"**Fidelity:** {fo}/{fn} ({100*fo/fn:.1f} %).\n",
-         "| arm | correction@5 (k≥1) | n=1 | n=3 | contamination@5 (k≥1) | collateral@5 |", "|---|---|---|---|---|---|"]
-    for a in ARMS:
-        coll = [x for x in pooled(a, 2) if not np.isnan(x)]
-        L.append(f"| {a} | {fmt(boot_mean(pooled(a,0)))} | {fmt(boot_mean(pooled(a,0,1)))} | {fmt(boot_mean(pooled(a,0,3)))} | "
-                 f"{fmt(boot_mean(pooled(a,1)), pct=False)} | {fmt(boot_mean(coll))} |")
-    # per-k table for A1
-    L.append("\nA1 (Mem0 default) correction@5 by cell:\n\n| n \\ k | " + " | ".join(str(k) for k in (0, 1, 2, 3, 5)) + " |\n|---|---|---|---|---|---|")
+def positive(ci):
+    return ci[1] > 0
+
+
+def negative(ci):
+    return ci[2] < 0
+
+
+def includes_zero(ci):
+    return ci[1] <= 0 <= ci[2]
+
+
+def verdict(flag):
+    return 'PASS' if flag else 'FAIL'
+
+
+def d2_intervals(cells, targets, legacy_row_order=False):
+    # The legacy report used sorted (target,n,k) cells and ignored clustering.
+    keys = cells if legacy_row_order else sorted(cells)
+    return boot_mean([cells[k] for k in keys if np.isfinite(cells[k])]), target_bootstrap(cells, targets)
+
+
+def d2_report(rows):
+    targets = validate_grid(rows)
+    table = swaps_table(rows)
+    lines = ['## D2 target-level bootstrap', '', 'Every entry is legacy cell bootstrap → corrected target bootstrap. Rates are percentages; contamination is counts.', '',
+             '| Arm | Correction@5 | n=1 | n=3 | Contamination@5 | Collateral@5 | Stale-wins (exploratory) | Copy penalty (pts) |',
+             '|---|---|---|---|---|---|---|---|']
+    def vals(arm, idx, n=None):
+        return {k: v[idx] for k, v in table[arm].items() if k[2] >= 1 and (n is None or k[1] == n)}
+    def subtract(a, b):
+        if a.keys() != b.keys():
+            raise ValueError('Paired D2 cells disagree')
+        return {key: a[key] - b[key] for key in a}
+    def dose(arm, idx):
+        return {key: table[arm][(key[0], 3, key[2])][idx] - value for key, value in vals(arm, idx, 1).items()}
+    def compare(cells, pct=True, legacy_row_order=False):
+        old, new = d2_intervals(cells, targets, legacy_row_order)
+        return f'{fmt(old, pct)} → {fmt(new, pct)}'
+    for arm in ARMS:
+        metrics = [vals(arm, 0), vals(arm, 0, 1), vals(arm, 0, 3), vals(arm, 1), vals(arm, 2), vals(arm, 3), dose(arm, 0)]
+        lines.append('| ' + arm + ' | ' + ' | '.join(compare(m, pct=i != 3, legacy_row_order=i >= 5) for i, m in enumerate(metrics)) + ' |')
+    contrasts = {'H1c correction n3−n1': dose(A1, 0), 'H1c contamination n3−n1': dose(A1, 1),
+                 'H2 D2 copy penalty A1−A2': subtract(dose(A1, 0), dose(A2, 0)),
+                 'H4a correction A4−A1': subtract(vals(A4, 0), vals(A1, 0)),
+                 'H4a contamination A4−A1': subtract(vals(A4, 1), vals(A1, 1)),
+                 'H4a collateral A4−A1': subtract(vals(A4, 2), vals(A1, 2))}
+    lines += ['', '| Contrast | Legacy | Corrected |', '|---|---|---|']
+    estimates = {}
+    for name, cells in contrasts.items():
+        old, new = d2_intervals(cells, targets)
+        estimates[name] = new
+        lines.append(f'| {name} | {fmt(old, "contamination" not in name)} | {fmt(new, "contamination" not in name)} |')
+    h1c = negative(estimates['H1c correction n3−n1']) and estimates['H1c contamination n3−n1'][0] > 0
+    h4a = positive(estimates['H4a correction A4−A1']) and negative(estimates['H4a contamination A4−A1']) and abs(estimates['H4a collateral A4−A1'][0]) <= .02
+    lines += ['', 'A1 fixed-cell correction@5 (each cell already has one row per target):', '', '| n | k=0 | k=1 | k=2 | k=3 | k=5 |', '|---|---|---|---|---|---|']
     for n in (1, 3):
-        L.append(f"| {n} | " + " | ".join(f"{100*np.mean([S['A1_mem0'][key][0] for key in keys if key[1]==n and key[2]==k]):.1f}" for k in (0, 1, 2, 3, 5)) + " |")
-    V = {}
-    # H1c: paired per (target,k) n=3 minus n=1
-    def ndiff(arm, idx):
-        d = []
-        for key in keys:
-            t, n, k = key
-            if n == 1 and k >= 1:
-                d.append(S[arm][(t, 3, k)][idx] - S[arm][key][idx])
-        return d
-    h1c = boot_mean(ndiff("A1_mem0", 0)); h1c_cont = boot_mean(ndiff("A1_mem0", 1))
-    V["H1c"] = (h1c[2] < 0, f"correction@5 n=3 minus n=1: {fmt(h1c)} pts (rule CI<0); contamination@5 change {fmt(h1c_cont, pct=False)}")
-    dd = np.array(ndiff("A1_mem0", 0)) - np.array(ndiff("A2_no_entity", 0))
-    V["H2_D2"] = boot_mean(dd)
-    a4 = paired(pooled("A4_collapse_0.90", 0), pooled("A1_mem0", 0))
-    a4c = paired(pooled("A4_collapse_0.90", 1), pooled("A1_mem0", 1))
-    c1 = [x for x in pooled("A1_mem0", 2)]; c4 = [x for x in pooled("A4_collapse_0.90", 2)]
-    m = ~(np.isnan(c1) | np.isnan(c4))
-    a4coll = paired(np.array(c4)[m], np.array(c1)[m])
-    V["H4a"] = (a4[1] > 0 and a4c[2] < 0 and abs(a4coll[0]) <= 0.02,
-                f"correction@5 A4−A1 {fmt(a4)} pts; contamination A4−A1 {fmt(a4c, pct=False)}; collateral {fmt(a4coll)} pts")
-    # chart: correction@5 vs k for n=1,3 under A1 and A4
-    fig, ax = plt.subplots(figsize=(6.4, 3.0))
-    for arm, col, ls in [("A1_mem0", ALLOC, "-"), ("A4_collapse_0.90", TEAL, "-"), ("A0_semantic", GREY, ":")]:
-        for n, mk in [(1, "o"), (3, "s")]:
-            ys = [100 * np.mean([S[arm][key][0] for key in keys if key[1] == n and key[2] == k]) for k in (0, 1, 2, 3, 5)]
-            ax.plot([0, 1, 2, 3, 5], ys, ls, marker=mk, color=col, label=f"{arm.split('_',1)[1]} n={n}")
-    ax.set_xlabel("corrections added (k)"); ax.set_ylabel("correction@5 (%)"); ax.set_ylim(0, 100)
-    ax.legend(fontsize=7.5, ncol=3, frameon=False); ax.set_title("controlled swaps: is a correction in Mem0's top 5?", fontsize=9.5, color=INK)
-    plt.tight_layout(); plt.savefig(out + "/fig_swaps.png", dpi=160); plt.close()
-    return "\n".join(L), V
+        lines.append(f'| {n} | ' + ' | '.join(fmt(target_bootstrap({key: v[0] for key, v in table[A1].items() if key[1:] == (n, k)}, targets)) for k in (0, 1, 2, 3, 5)) + ' |')
+    return lines, {'H1c': verdict(h1c), 'H4a': verdict(h4a)}, estimates['H2 D2 copy penalty A1−A2']
 
 
-if __name__ == "__main__":
-    out = sys.argv[1] if len(sys.argv) > 1 else "."
-    parts, verdicts = [], {}
-    try:
-        t, v, _ = lme_section(load("work/lme.jsonl"), out); parts.append(t); verdicts.update(v)
-    except FileNotFoundError:
-        pass
-    try:
-        t, v = swaps_section(load("work/swaps.jsonl"), out); parts.append(t); verdicts.update(v)
-    except FileNotFoundError:
-        pass
-    print("\n\n".join(parts))
-    print("\n### verdict inputs")
-    for k, v in verdicts.items():
-        print(k, v)
+def d1_report(rows, labels, mode, orders, d2_h2, sensitivity=False):
+    groups = {g: {q for q, label in labels.items() if label == g} for g in ('CURRENT', 'PAST', 'BOTH')}
+    groups['KU'] = set(labels)
+    groups['TR'] = {r['qid'] for r in rows if r['kind'] == 'TR'}
+    all_metrics = {arm: lme_metrics(rows, order, mode, sensitivity) for arm, order in orders.items()}
+    title = 'gold-order sensitivity for 618f13b2' if sensitivity else mode
+    lines = [f'## D1 — {title}', '']
+    for group, metrics in [('KU', ('stale_wins', 'new@1', 'new@5', 'new@10')), ('TR', ('evidence@10', 'oldest@10')),
+                           ('CURRENT', ('stale_wins', 'new@1', 'new@5', 'new@10')),
+                           ('PAST', ('old@1', 'old@5', 'old@10')), ('BOTH', ('both@1', 'both@5', 'both@10'))]:
+        lines += [f'### {group} (n={len(groups[group])})', '', '| Arm | ' + ' | '.join(metrics) + ' |', '|---|' + '---|' * len(metrics)]
+        for arm, records in all_metrics.items():
+            sub = select(records, groups[group])
+            lines.append('| ' + arm + ' | ' + ' | '.join(fmt(summary(sub, m)) for m in metrics) + ' |')
+        lines.append('')
+    def cohort(arm, group):
+        return select(all_metrics[arm], groups[group])
+    def diff(a, b, group, metric):
+        return paired_questions(cohort(a, group), cohort(b, group), metric)
+    contrasts = {'H2 D1 KU stale A1−A2': diff(A1, A2, 'KU', 'stale_wins'),
+                 'H3 KU new@5 A3−A1': diff(A3, A1, 'KU', 'new@5'), 'H3 TR oldest@10 A3−A1': diff(A3, A1, 'TR', 'oldest@10'),
+                 'H4b KU new@5 A4−A1': diff(A4, A1, 'KU', 'new@5'), 'H4c TR oldest@10 A4−A1': diff(A4, A1, 'TR', 'oldest@10'),
+                 'CURRENT stale A3−A1': diff(A3, A1, 'CURRENT', 'stale_wins'), 'CURRENT new@1 A3−A1': diff(A3, A1, 'CURRENT', 'new@1'),
+                 'CURRENT new@5 A3−A1': diff(A3, A1, 'CURRENT', 'new@5'), 'PAST old@5 A3−A1': diff(A3, A1, 'PAST', 'old@5'),
+                 'CURRENT stale A1−A2': diff(A1, A2, 'CURRENT', 'stale_wins'), 'CURRENT new@5 A4−A1': diff(A4, A1, 'CURRENT', 'new@5')}
+    lines += ['| Paired contrast | Estimate (pts) |', '|---|---|']
+    lines += [f'| {key} | {fmt(value)} |' for key, value in contrasts.items()]
+    a1 = cohort(A1, 'KU')
+    hi, lo = ([r['stale_wins'] for r in a1.values() if r['dose_hi'] == flag and np.isfinite(r['stale_wins'])] for flag in (True, False))
+    dose = (np.nan,)*3
+    if hi and lo:
+        rng = np.random.default_rng(0)
+        dose = interval(np.mean(hi)-np.mean(lo), [rng.choice(hi, len(hi)).mean()-rng.choice(lo, len(lo)).mean() for _ in range(10000)])
+    lines += ['', f'H1b: high-dose n={len(hi)}, remaining n={len(lo)}; descriptive difference {fmt(dose)} pts.']
+    # The original minimum group size was not registered. Apply the literal rule and flag low power.
+    v = {'H1a': verdict(summary(a1, 'stale_wins')[1] > .1),
+         'H1b': (verdict(positive(dose)) + ' (very small high-dose group)' if min(len(hi), len(lo)) < 3 else verdict(positive(dose))) if hi and lo and not includes_zero(dose) else 'underpowered',
+         'H2': verdict(positive(contrasts['H2 D1 KU stale A1−A2']) or negative(d2_h2)),
+         'H3': verdict(positive(contrasts['H3 KU new@5 A3−A1']) and negative(contrasts['H3 TR oldest@10 A3−A1'])),
+         'H4b': verdict(includes_zero(contrasts['H4b KU new@5 A4−A1'])),
+         'H4c': verdict(contrasts['H4c TR oldest@10 A4−A1'][2] >= 0)}
+    lines += ['', f'CURRENT H1a (post-label correction): {fmt(summary(cohort(A1, "CURRENT"), "stale_wins"))}; {verdict(summary(cohort(A1, "CURRENT"), "stale_wins")[1] > .1)}.']
+    return lines, v, all_metrics
 
 
-def swaps_exploratory(rows):
-    """Exploratory (not preregistered): direct stale-vs-new contest, and each arm's copy penalty."""
-    from mcb.analyze import ranked, best_rank, boot_mean, fmt
-    out = ["\n**Exploratory (not preregistered).** stale-wins = some old copy outranks every correction (k ≥ 1, either in the pool); copy penalty = correction@5 at n = 3 minus n = 1, paired by (target, k).\n",
-           "| arm | stale-wins (k≥1) | copy penalty (pts) |", "|---|---|---|"]
-    from mcb.analyze import swaps_table
-    S = swaps_table(rows)
-    for arm in ["A0_semantic", "A1_mem0", "A2_no_entity", "A3_recency_0.3", "A4_collapse_0.90"]:
-        sw = []
-        for r in rows:
-            if r["k"] < 1:
-                continue
-            order = ranked(arm, r["pool"])
-            bo, bn = best_rank(order, r["old_ids"]), best_rank(order, r["new_ids"])
-            if np.isfinite(bo) or np.isfinite(bn):
-                sw.append(float(bo < bn))
-        pen = [S[arm][(t, 3, k)][0] - S[arm][(t, 1, k)][0] for (t, n, k) in S[arm] if n == 1 and k >= 1]
-        out.append(f"| {arm} | {fmt(boot_mean(sw))} (n={len(sw)}) | {fmt(boot_mean(pen))} |")
-    return "\n".join(out)
+def generate(lme, swaps, labels):
+    for name, rows in [('D1', lme), ('D2', swaps)]:
+        ok, total = fidelity(rows)
+        if not total or ok / total < .99:
+            raise ValueError(f'{name} fidelity failed: {ok}/{total}')
+    prepare_embeddings(lme + swaps)
+    orders = {a: {r['qid']: ranked(a, r['pool']) for r in lme} for a in ARMS}
+    d2, v2, h2 = d2_report(swaps)
+    before, vb, mb = d1_report(lme, labels, 'calendar', orders, h2)
+    after, va, ma = d1_report(lme, labels, 'timestamp', orders, h2)
+    sensitivity, _, _ = d1_report(lme, labels, 'timestamp', orders, h2, True)
+    lines = ['# Study 1 replay', '', f'Archive consistency (A1 recomputed from saved components vs IDs saved by the scorer hook; not a fidelity check, see FIDELITY_PLAN.md): D1 {fidelity(lme)}, D2 {fidelity(swaps)}.', '']
+    lines += before + [''] + after + [''] + d2
+    lines += ['', '## Verdicts', '', '| Hypothesis | Calendar (target bootstrap D2) | Timestamp (target bootstrap D2) |', '|---|---|---|']
+    vb.update(v2); va.update(v2)
+    lines += [f'| {h} | {vb[h]} | {va[h]} |' for h in ('H1a','H1b','H1c','H2','H3','H4a','H4b','H4c')]
+    lines += ['', '## Every changed question-level retrieval metric', '', 'Ranks are 1-based here; ∞ means absent. Only changed metrics are listed (TRUE/FALSE shown as 1/0).', '', '| Question | Arm | Changes calendar → timestamp |', '|---|---|---|']
+    for r in lme:
+        q = r['qid']
+        for a in ARMS:
+            changes = []
+            for m, old in mb[a][q].items():
+                new = ma[a][q][m]
+                if old == new or (np.isnan(old) and np.isnan(new)):
+                    continue
+                def show(x):
+                    return str(int(x)+1) if m.endswith('_rank') and np.isfinite(x) else '∞' if np.isinf(x) else str(int(x)) if np.isfinite(x) else 'undefined'
+                changes.append(f'{m} {show(old)} → {show(new)}')
+            if changes:
+                lines.append(f'| {q} | {a} | ' + '; '.join(changes) + ' |')
+    lines += ['', '## Sensitivity (semantic order for contradictory sneaker question)', '', 'This is exploratory and swaps the chronological old/new assignments only for 618f13b2.', ''] + sensitivity
+    return '\n'.join(lines) + '\n'
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--out', type=Path, default=ROOT / 'results/research_integrity_replay.md')
+    ap.add_argument('--targets', type=Path, help='Optional local screened swap targets JSONL for independent text verification')
+    args = ap.parse_args()
+    labels = {q['qid']: q['label'] for q in json.loads((ROOT / 'results/ku_labels.json').read_text())['questions']}
+    swaps = load(ROOT / 'results/raw/swaps.jsonl.gz')
+    if args.targets:
+        checked, missing = verify_swap_texts(swaps, load(args.targets))
+        print(f'Swap texts verified: {checked}; absent from archived pools: {missing}')
+    text = generate(load(ROOT / 'results/raw/lme.jsonl.gz'), swaps, labels)
+    args.out.write_text(text)
+    print(f'Wrote {args.out}')
+
+
+if __name__ == '__main__':
+    main()
