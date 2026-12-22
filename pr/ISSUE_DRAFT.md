@@ -12,13 +12,13 @@
 
 Since the April 2026 algorithm, `add()` is ADD-only, so when a user's fact changes the old memory and the update coexist. OSS `search()` ranks them with `score_and_rank` on semantic + BM25 + entity relevance only; `created_at` plays no part (the time-aware parameters are platform-only).
 
-I measured what this does on LongMemEval-S (cleaned), retrieval only, `mem0ai 2.2.1` / `50d6f44`, one memory per user turn with `created_at` set from the session date:
+I measured what this does on LongMemEval-S (cleaned), retrieval only, `mem0ai 2.2.1` / `50d6f44`, one memory per user turn with `created_at` set from the session date. This is not the default write path: I stored raw messages with `add(infer=False)`, so no LLM extracted facts, and called the private `_link_entities_for_memory` after each write so that the entity boost was active. I have not tested default `add()`.
 
 - On the 56 knowledge-update questions that ask for the **current** value, **the older evidence turn outranks the update in 59 %** (95 % CI 46–71 %). The update is the top-1 result in 21 %.
 - The update is still in the top 5 for 98 %, so a reader LLM that weighs dates may often recover; what is wrong is the order. Callers that use `top_k=1`, or that trust rank, get the stale fact.
-- On 75 controlled fact swaps, each extra stale copy lowers the update's chance of reaching the top 5 (−9.3 pts from 1 to 3 copies, CI −12.7 to −6.3).
+- On 75 controlled fact swaps, going from one stale copy to three lowers the update's chance of reaching the top 5 by 9.3 pts (95 % CI 4.3 to 15.0, resampling whole swaps). These stores were small (20–27 memories each).
 
-Preregistration, code, raw per-query outputs (every candidate with its score components) and a fidelity check (offline re-ranking reproduces `search()` on 947/947 queries): https://github.com/shashwat01mishra/memory-correction-bench
+Preregistration, code, raw per-query outputs (every candidate with its score components) and a fidelity check (offline re-ranking matches the top 10 returned by public `search()` on 947/947 queries): https://github.com/shashwat01mishra/memory-correction-bench
 
 ### Proposed Solution
 
