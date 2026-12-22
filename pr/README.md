@@ -2,12 +2,9 @@
 
 **Status:** prepared, not submitted. Nothing here has been posted to mem0ai/mem0.
 
-## Mem0's rules (from its `AGENTS.md`), which decide the order
+**AI disclosure:** this patch was written with Claude.
 
-1. **Issue first.** A PR that does not link an issue carrying the `accepted` label is closed by a bot within a minute. So the first public step is the issue below, not the PR.
-2. **CLA.** You must sign Mem0's Contributor License Agreement yourself (the bot links it on your first PR). Nobody can sign for you.
-3. **AI disclosure.** The PR template asks how the code was written. This patch was written with Claude; say so.
-4. **"You must be able to explain every line of your diff without asking an AI tool. This is the one rule that does not bend."** Read the patch until you can.
+**Related:** [issue #7535](https://github.com/mem0ai/mem0/issues/7535) already reports the problem, and [#7538](https://github.com/mem0ai/mem0/pull/7538), [#8016](https://github.com/mem0ai/mem0/pull/8016) and [#8022](https://github.com/mem0ai/mem0/pull/8022) propose other fixes. Mem0 reviews a pull request only if it links an issue labelled `accepted`.
 
 ## Files
 
@@ -17,7 +14,6 @@
   - `mem0/memory/main.py`: both sync and async search pass `self.config.recency_weight`.
   - `tests/utils/test_scoring.py`: 8 tests, written first and seen to fail.
   - `docs/open-source/configuration.mdx`: one accordion entry (Mem0 requires docs for public API changes).
-- `ISSUE_DRAFT.md` — the issue to open first.
 
 ## Checks run (2026-12-11)
 
@@ -26,9 +22,9 @@
 - `ruff check` / `ruff format --check` at line length 120: clean.
 - End-to-end: patched `Memory(recency_weight=0.3).search(top_k=5)` returns exactly the experiment's A3 top-5 on 10/10 LongMemEval KU questions.
 
-## Design choices you should be able to defend
+## Design choices
 
-- **Rank-based, not time-decay.** Recency is a memory's rank by `created_at` among the eligible candidates (newest = 1). It needs no half-life parameter and does not depend on how far apart in time memories are. Cost: a memory one second newer gets the full step over its neighbour.
+- **Rank-based, not time-decay.** Recency is a memory's rank by `created_at` among the eligible candidates (newest = 1). It needs no half-life parameter and does not depend on how far apart in time memories are. Cost: a memory one second newer gets the full step over its neighbour. The term also depends on the candidate set: an extra candidate that is never returned can change the order of those that are.
 - **Only eligible candidates are ranked** (semantic ≥ threshold). An irrelevant newer memory below the threshold cannot push the relevant update's recency below 1 (`test_below_threshold_candidates_do_not_shift_recency`).
 - **`(combined + w·rec) / (1 + w)`** keeps scores in [0, 1], which other code and users may rely on, and gives exactly the ranking tested in the experiment.
 - **Off by default.** Recency costs questions about the past: on the 9 knowledge-update questions that ask for an earlier value, w = 0.3 drops it from the top 5 in a third of cases (89 % → 56 %; see the correction in RESULTS.md). So it is opt-in.

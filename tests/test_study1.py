@@ -100,10 +100,21 @@ class DocumentTests(unittest.TestCase):
         old = {a for a, b in pairs} - {b for a, b in pairs}
         self.assertGreater(len(old), 40)
         self.assertEqual([x for x in old if x in body], [])
-        for doc in ('README.md', 'pr/ISSUE_DRAFT.md'):
-            text = (ROOT / doc).read_text()
-            self.assertNotIn('12.7', text)
-            self.assertNotIn('each extra stale copy', text)
+        readme = (ROOT / 'README.md').read_text()
+        self.assertNotIn('12.7', readme)
+        self.assertNotIn('each extra stale copy', readme)
+
+    def test_readme_headline_numbers_match_replay(self):
+        readme = (ROOT / 'README.md').read_text()
+        cal = self.replay.split('## D1 — calendar')[1].split('## D1 — timestamp')[0]
+        row = lambda arm, a, b: next(x for x in cal.split(a)[1].split(b)[0].splitlines() if x.startswith(f'| {arm} |')).split('|')[2:-1]
+        num = lambda cell: [round(float(x)) for x in re.findall(r'[\d.]+', cell)]
+        stale, top1, top5, _ = row('A1_mem0', '### CURRENT', '### PAST')
+        self.assertEqual((num(stale), num(top1)[0], num(top5)), ([59, 46, 71], 21, [98, 95, 100]))
+        self.assertEqual(num(row('A1_mem0', '### KU', '### TR')[0]), [57, 46, 69])
+        self.assertEqual([num(row(a, '### PAST', '### BOTH')[1])[0] for a in ('A1_mem0', 'A3_recency_0.3')], [89, 56])
+        for text in ('**59 %** (95 % CI 46–71 %)', '57 % [46, 69]', 'top 5 for 98 %**', '(95–100 %)', 'only 21 %', '56 % instead of 89 %', '9.3 points [4.3, 15.0]'):
+            self.assertIn(text, readme)
 
 
 class FidelityTests(unittest.TestCase):
